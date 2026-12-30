@@ -1,0 +1,987 @@
+#!/usr/bin/env python3
+"""Batch convert QQ / WeChat sticker cache files to GIF.
+
+Only Pillow is required. The input files are opened read-only; results are
+written into the output directory (never into the client cache).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import threading
+import uuid
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    sys.stderr.write(
+        "缺少 Pillow。请先运行：python -m pip install Pillow\n"
+        "（本机自带的 DSH Python 已包含 Pillow，可直接用 run.bat 启动）\n"
+    )
+    raise SystemExit(1)
+
+
+FORMAT_LABELS = {
+    "gif": "GIF",
+    "png": "PNG",
+    "apng": "APNG",
+    "jpeg": "JPG",
+    "webp": "WebP",
+    "bmp": "BMP",
+}
+THUMBNAIL_DIRS = {
+    "thumb",
+    "thumbs",
+    "thumbnail",
+    "thumbnails",
+    "thumbtemp",
+    "preview",
+    "previews",
+}
+IGNORED_METADATA_EXTENSIONS = {
+    ".json", ".zip", ".txt", ".ini", ".db", ".xml", ".log",
+    ".lnk", ".cfg", ".plist", ".yaml", ".yml",
+}
+ALPHA_THRESHOLD = 128
+DEFAULT_FRAME_MS = 100
+MIN_FRAME_MS = 20
+MAX_PREVIEW_ITEMS = 120
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _png_is_apng(path: Path, file_size: int) -> bool:
+    """An APNG has an acTL chunk before the first IDAT chunk."""
+    with path.open("rb") as fh:
+        fh.seek(8)
+        while fh.tell() + 8 <= file_size:
+            header = fh.read(8)
+            if len(header) < 8:
+                break
+            length = int.from_bytes(header[:4], "big")
+            ctype = header[4:8]
+            if ctype == b"acTL":
+                return True
+            if ctype == b"IDAT":
+                return False
+            next_pos = fh.tell() + length + 4
+            if length > file_size or next_pos > file_size:
+                break
+            fh.seek(next_pos)
+    return False
+
+
+def sniff_format(path: Path) -> Optional[str]:
+    """Detect the real container by magic bytes, ignoring file extensions."""
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as fh:
+            head = fh.read(32)
+    except OSError:
+        return None
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "apng" if _png_is_apng(path, file_size) else "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head.startswith(b"BM"):
+        return "bmp"
+    return None
+
+
+def sanitize_prefix(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", name).strip("_-")
+    return (cleaned or "sticker")[:32]
+
+
+def default_output_path(input_path: Path) -> Path:
+    resolved = input_path.resolve()
+    return resolved.parent / f"{resolved.name}_gif"
+
+
+def collect_files(
+    input_path: Path,
+    output_dir: Path,
+    recursive: bool,
+    include_thumbnails: bool,
+    exclude_dirs: list[str],
+) -> tuple[list[Path], list[str]]:
+    """Return input files in stable order and the directories we skipped."""
+    if input_path.is_file():
+        return [input_path], []
+    excluded = {d.casefold() for d in exclude_dirs}
+    if not include_thumbnails:
+        excluded |= THUMBNAIL_DIRS
+
+    output_resolved = output_dir.resolve()
+    files: list[Path] = []
+    skipped_dirs: list[str] = []
+
+    def on_walk_error(error: OSError) -> None:
+        print(f"[警告] 无法读取目录 {error.filename}: {error}", file=sys.stderr)
+
+    if not recursive:
+        candidates = sorted(input_path.iterdir(), key=lambda p: p.name.casefold())
+        return [
+            p for p in candidates
+            if p.is_file() and not _is_ignored_metadata(p)
+        ], []
+
+    for root, dirs, names in os.walk(input_path, onerror=on_walk_error):
+        root_path = Path(root)
+        kept_dirs = []
+        for d in sorted(dirs, key=str.casefold):
+            candidate = (root_path / d).resolve()
+            if d.startswith(".") or d.casefold() in excluded:
+                skipped_dirs.append(str((root_path / d).relative_to(input_path)))
+                continue
+            if candidate == output_resolved or candidate.is_relative_to(output_resolved):
+                skipped_dirs.append(str((root_path / d).relative_to(input_path)))
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for name in sorted(names, key=str.casefold):
+            path = root_path / name
+            if path.is_file() and not _is_ignored_metadata(path):
+                files.append(path)
+    files.sort(key=lambda p: p.relative_to(input_path).as_posix().casefold())
+    return files, skipped_dirs
+
+
+def _is_ignored_metadata(path: Path) -> bool:
+    if path.name.casefold() == ".ds_store":
+        return True
+    return path.suffix.casefold() in IGNORED_METADATA_EXTENSIONS
+
+
+def filter_qq_system_resources(input_path: Path, files: list[Path]) -> list[Path]:
+    """For QQ BaseEmojiSyastems keep one best source per system emoji.
+
+    QQ stores each system emoji as EmojiSystermResource/<id>/apng/<id>.png
+    and additional png/lottie variants. Converting every variant produces
+    hundreds of redundant GIFs and takes much longer, so prefer the APNG
+    animation and fall back to the PNG variant only when there is no APNG.
+    """
+    resource_root = input_path / "EmojiSystermResource"
+    if not resource_root.is_dir():
+        return files
+    groups: dict[str, list[Path]] = {}
+    others: list[Path] = []
+    for path in files:
+        try:
+            relative = path.relative_to(resource_root)
+        except ValueError:
+            others.append(path)
+            continue
+        parts = relative.parts
+        if len(parts) >= 3:
+            groups.setdefault(parts[0], []).append(path)
+        else:
+            others.append(path)
+    selected: list[Path] = []
+    for paths in groups.values():
+        apng_files = [
+            p for p in paths
+            if len(p.relative_to(resource_root).parts) >= 3
+            and p.relative_to(resource_root).parts[1].casefold() == "apng"
+        ]
+        png_files = [
+            p for p in paths
+            if len(p.relative_to(resource_root).parts) >= 3
+            and p.relative_to(resource_root).parts[1].casefold() == "png"
+        ]
+        candidates = apng_files or png_files
+        if candidates:
+            selected.append(_best_variant(candidates))
+    # keep any files outside the standard id/variant/file layout
+    selected.extend(others)
+    selected.sort(key=lambda p: p.relative_to(input_path).as_posix().casefold())
+    return selected
+
+
+def _best_variant(paths: list[Path]) -> Path:
+    if len(paths) == 1:
+        return paths[0]
+
+    def score(path: Path) -> tuple[int, int, int]:
+        try:
+            with Image.open(path) as img:
+                width, height = img.size
+                frames = int(getattr(img, "n_frames", 1) or 1)
+            pixel_area = width * height * frames
+        except Exception:
+            pixel_area = 0
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        return pixel_area, size, len(path.name)
+
+    return max(paths, key=score)
+
+
+def _duration_to_ms(value: object) -> int:
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def read_frames(
+    path: Path, max_frames: int = 0
+) -> tuple[list[Image.Image], list[int], int, bool, tuple[int, int]]:
+    """Decode every frame to full-canvas RGBA.
+
+    Returns (frames, durations_ms, loop, truncated, (width, height)).
+    """
+    with Image.open(path) as img:
+        width, height = img.size
+        total = max(1, int(getattr(img, "n_frames", 1) or 1))
+        count = total
+        truncated = False
+        if max_frames > 0 and total > max_frames:
+            count = max_frames
+            truncated = True
+        frames: list[Image.Image] = []
+        durations: list[int] = []
+        loop_raw = img.info.get("loop", 0)
+        for index in range(count):
+            try:
+                img.seek(index)
+                img.load()
+            except EOFError:
+                break
+            frames.append(img.convert("RGBA"))
+            durations.append(_duration_to_ms(img.info.get("duration", 0)))
+        if not frames:
+            raise ValueError("图片没有任何可解码的帧")
+        if len(frames) == 1:
+            durations = [0]
+            loop = 0
+        else:
+            durations = [
+                max(MIN_FRAME_MS, d or DEFAULT_FRAME_MS) for d in durations
+            ]
+            try:
+                loop = int(loop_raw)
+            except (TypeError, ValueError):
+                loop = 0
+        return frames, durations, loop, truncated, (width, height)
+
+
+def pixel_fingerprint(
+    frames: list[Image.Image], durations: list[int], loop: int
+) -> str:
+    """Hash decoded RGBA pixels + timing so re-encoded copies dedupe."""
+    digest = hashlib.sha256()
+    frame0 = frames[0]
+    digest.update(f"{frame0.width}x{frame0.height}|frames={len(frames)}|loop={loop}|".encode())
+    animated = len(frames) > 1
+    for frame, duration in zip(frames, durations):
+        if animated:
+            digest.update(int(duration).to_bytes(8, "little"))
+        digest.update(frame.tobytes())
+    return digest.hexdigest()
+
+
+def _palette_from_frames(
+    frames: list[Image.Image], reserve_transparency: bool
+) -> bytes:
+    """Build one shared palette (255 or 256 colours) from sampled frames."""
+    max_colors = 255 if reserve_transparency else 256
+    sample_count = min(len(frames), 24)
+    if sample_count == 1:
+        indices = [0]
+    else:
+        indices = sorted(
+            {round(i * (len(frames) - 1) / (sample_count - 1)) for i in range(sample_count)}
+        )
+    cell = 96
+    cols = min(8, len(indices))
+    rows = (len(indices) + cols - 1) // cols
+    mosaic = Image.new("RGB", (cols * cell, rows * cell), (0, 0, 0))
+    for slot, frame_idx in enumerate(indices):
+        thumb = frames[frame_idx].convert("RGB")
+        thumb.thumbnail((cell, cell), Image.Resampling.LANCZOS)
+        x = (slot % cols) * cell + (cell - thumb.width) // 2
+        y = (slot // cols) * cell + (cell - thumb.height) // 2
+        mosaic.paste(thumb, (x, y))
+    quantized = mosaic.quantize(
+        colors=max_colors,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.NONE,
+    )
+    raw = list(quantized.getpalette() or [])
+    palette = bytearray(768)
+    usable = min(len(raw), max_colors * 3)
+    palette[:usable] = bytes(raw[:usable])
+    if reserve_transparency:
+        # Reserve index 255 for transparent pixels; duplicate colour 0 there so
+        # nearest-colour mapping never introduces an odd filler colour.
+        palette[255 * 3 : 256 * 3] = palette[0:3]
+    return bytes(palette)
+
+
+def _frames_to_gif_frames(
+    frames: list[Image.Image], palette_bytes: bytes, reserve_transparency: bool
+) -> list[Image.Image]:
+    palette_img = Image.new("P", (1, 1))
+    palette_img.putpalette(palette_bytes)
+    dither = Image.Dither.FLOYDSTEINBERG
+    converted: list[Image.Image] = []
+    for frame in frames:
+        p = frame.convert("RGB").quantize(
+            palette=palette_img,
+            dither=dither,
+        )
+        p.putpalette(palette_bytes)
+        if reserve_transparency:
+            # Index 255 may be selected as a duplicate of colour 0; remap it to
+            # colour 0 for opaque pixels before marking real alpha pixels.
+            mask255 = p.point(lambda v: 255 if v == 255 else 0, mode="1")
+            p.paste(0, mask=mask255)
+            alpha = frame.getchannel("A")
+            transparent_mask = alpha.point(
+                lambda a: 255 if a < ALPHA_THRESHOLD else 0, mode="1"
+            )
+            p.paste(255, mask=transparent_mask)
+            p.putpalette(palette_bytes)
+        converted.append(p)
+    return converted
+
+
+def _frame_to_paletted(frame: Image.Image, reserve_transparency: bool) -> Image.Image:
+    """Quantize one frame with its own optimal 255/256-colour palette.
+
+    Per-frame local palettes preserve many more colours than one shared
+    palette across an animation, making gradients and multi-colour stickers
+    visibly clearer.
+    """
+    colors = 255 if reserve_transparency else 256
+    p = frame.convert("RGB").quantize(
+        colors=colors,
+        method=Image.Quantize.MEDIANCUT,
+        dither=Image.Dither.FLOYDSTEINBERG,
+    )
+    palette = list(p.getpalette() or [])
+    palette = (palette + [0] * (768 - len(palette)))[:768]
+    if reserve_transparency:
+        palette[255 * 3 : 256 * 3] = palette[0:3]
+        p.putpalette(palette)
+        mask255 = p.point(lambda v: 255 if v == 255 else 0, mode="1")
+        p.paste(0, mask=mask255)
+        alpha = frame.getchannel("A")
+        transparent_mask = alpha.point(
+            lambda a: 255 if a < ALPHA_THRESHOLD else 0, mode="1"
+        )
+        p.paste(255, mask=transparent_mask)
+    p.putpalette(palette)
+    return p
+
+
+def save_gif(
+    frames: list[Image.Image],
+    durations: list[int],
+    loop: int,
+    output_path: Path,
+) -> None:
+    has_transparency = any(
+        frame.getchannel("A").getextrema()[0] < ALPHA_THRESHOLD for frame in frames
+    )
+    gif_frames = [_frame_to_paletted(frame, has_transparency) for frame in frames]
+    save_kwargs: dict[str, object] = {
+        "format": "GIF",
+        "optimize": False,
+    }
+    if has_transparency:
+        save_kwargs["transparency"] = 255
+    if len(gif_frames) > 1:
+        save_kwargs.update(
+            save_all=True,
+            append_images=gif_frames[1:],
+            duration=durations,
+            loop=loop,
+            disposal=2,
+        )
+    else:
+        save_kwargs.update(disposal=2)
+
+    fd, tmp_path = _create_temp_file(output_path.parent, prefix=".tmp_", suffix=".gif")
+    os.close(fd)
+    try:
+        gif_frames[0].save(tmp_path, **save_kwargs)
+        os.replace(tmp_path, output_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def copy_file_atomic(source: Path, output_path: Path) -> None:
+    fd, tmp_path = _create_temp_file(output_path.parent, prefix=".tmp_", suffix=".gif")
+    os.close(fd)
+    try:
+        shutil.copyfile(source, tmp_path)
+        os.replace(tmp_path, output_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _create_temp_file(
+    directory: Path, prefix: str = ".tmp_", suffix: str = ".gif", attempts: int = 64
+) -> tuple[int, Path]:
+    """Create a unique temp file with bounded retries and a clear permission error.
+
+    Windows Python 3.12's tempfile.mkstemp can loop for a very long time when
+    os.open raises PermissionError and os.access() still reports the folder as
+    writable (for example when a security product blocks writes). Use our own
+    bounded retry loop so blocked output directories fail fast with an
+    actionable error instead of spinning at 100% CPU.
+    """
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    last_error: Optional[BaseException] = None
+    for _ in range(max(1, attempts)):
+        target = directory / f"{prefix}{uuid.uuid4().hex[:12]}{suffix}"
+        try:
+            return os.open(str(target), flags, 0o600), target
+        except FileExistsError as exc:
+            last_error = exc
+            continue
+        except PermissionError as exc:
+            raise PermissionError(
+                f"无法写入输出目录：{directory}。请换到程序目录下的 output 文件夹或其他可写目录，"
+                "或检查 Windows 安全中心/杀毒软件是否拦截了本程序写入文件。"
+            ) from exc
+        except OSError as exc:
+            raise OSError(f"无法在输出目录创建临时文件：{directory} ({exc})") from exc
+    raise FileExistsError(f"无法在输出目录生成唯一临时文件：{directory}") from last_error
+
+
+def _load_font(size: int = 12) -> ImageFont.ImageFont:
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def build_preview(
+    previews: list[tuple[str, Image.Image]], output_path: Path
+) -> Optional[Path]:
+    if not previews:
+        return None
+    previews = previews[:MAX_PREVIEW_ITEMS]
+    cols = min(6, len(previews))
+    rows = (len(previews) + cols - 1) // cols
+    cell = 180
+    label_h = 26
+    pad = 10
+    width = cols * cell + (cols + 1) * pad
+    height = rows * (cell + label_h) + (rows + 1) * pad
+    sheet = Image.new("RGB", (width, height), (24, 24, 28))
+    draw = ImageDraw.Draw(sheet)
+    font = _load_font(12)
+
+    for index, (name, first_frame) in enumerate(previews):
+        row, col = divmod(index, cols)
+        x = pad + col * (cell + pad)
+        y = pad + row * (cell + label_h + pad)
+        tile = Image.new("RGBA", (cell, cell), (0, 0, 0, 0))
+        thumb = first_frame.copy()
+        thumb.thumbnail((cell - 8, cell - 8), Image.Resampling.LANCZOS)
+        tile.alpha_composite(thumb, ((cell - thumb.width) // 2, (cell - thumb.height) // 2))
+        # checkerboard so transparent GIFs are readable in the preview
+        checker = Image.new("RGB", (cell, cell), (40, 40, 46))
+        cdraw = ImageDraw.Draw(checker)
+        step = 16
+        for cy in range(0, cell, step):
+            for cx in range(0, cell, step):
+                if ((cx // step) + (cy // step)) % 2 == 0:
+                    cdraw.rectangle(
+                        (cx, cy, cx + step - 1, cy + step - 1), fill=(56, 56, 64)
+                    )
+        checker_rgba = checker.convert("RGBA")
+        checker_rgba.alpha_composite(tile)
+        sheet.paste(checker_rgba.convert("RGB"), (x, y))
+        label = name if len(name) <= 30 else "…" + name[-29:]
+        bbox = draw.textbbox((0, 0), label, font=font)
+        text_w = bbox[2] - bbox[0]
+        draw.text(
+            (x + (cell - text_w) // 2, y + cell + 5),
+            label,
+            fill=(225, 225, 230),
+            font=font,
+        )
+    sheet.save(output_path, "PNG")
+    return output_path
+
+
+def write_report(path: Path, manifest: dict) -> None:
+    stats = manifest["stats"]
+    items = manifest["items"]
+    lines = [
+        "表情转换 报告",
+        f"生成时间: {manifest['generated_at']}",
+        f"输入: {manifest['input']}",
+        f"输出: {manifest['output']}",
+        "",
+        f"扫描文件: {stats['scanned']}",
+        f"成功转换: {stats['converted']}（其中直接复制 GIF: {stats['copied_gif']}，重新编码: {stats['encoded']}）",
+        f"重复跳过: {stats['duplicates']}",
+        f"失败: {stats['failed']}",
+        f"不支持: {stats['unsupported']}",
+        f"跳过缩略图/预览目录: {stats['skipped_directories']}",
+        "",
+        "—— 成功 ——",
+    ]
+    for item in items:
+        if item["status"] == "converted":
+            extra = "（已截断帧数）" if item.get("truncated") else ""
+            lines.append(
+                f"[{item['action']}] {item['source_rel']} -> {item['output_file']} "
+                f"[{item['source_format']}, {item['frames']} 帧, {item['width']}x{item['height']}]{extra}"
+            )
+    lines.extend(["", "—— 重复 ——"])
+    for item in items:
+        if item["status"] == "duplicate":
+            lines.append(
+                f"{item['source_rel']} 与 {item['duplicate_of']} 重复（按 {item['matched_by']}）"
+            )
+    lines.extend(["", "—— 失败 / 不支持 ——"])
+    for item in items:
+        if item["status"] in ("failed", "unsupported"):
+            lines.append(f"[{item['status']}] {item['source_rel']}: {item['error']}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+
+
+def process(
+    input_path: Path,
+    output_dir: Path,
+    *,
+    prefix: Optional[str] = None,
+    recursive: bool = True,
+    include_thumbnails: bool = False,
+    exclude_dirs: Optional[list[str]] = None,
+    keep_duplicates: bool = False,
+    max_frames: int = 0,
+    make_preview: bool = True,
+    quiet: bool = False,
+    log_callback: Optional[Callable[[str], None]] = None,
+    progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    cancel_event: Optional[Any] = None,
+    workers: int = 0,
+) -> int:
+    warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+    emit_lock = threading.Lock()
+
+    def emit(message: str) -> None:
+        with emit_lock:
+            if log_callback is not None:
+                log_callback(message)
+            elif not quiet:
+                print(message)
+
+    def emit_error(message: str) -> None:
+        with emit_lock:
+            if log_callback is not None:
+                log_callback("错误：" + message)
+            else:
+                print(message, file=sys.stderr)
+
+    def report_progress(done: int, total: int, current: str = "") -> None:
+        if progress_callback is not None:
+            progress_callback(done, total, current)
+
+    def is_cancelled() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    input_path = input_path.expanduser()
+    output_dir = output_dir.expanduser()
+    if not input_path.exists():
+        emit_error(f"输入路径不存在：{input_path}")
+        return 1
+    input_path = input_path.resolve()
+    if input_path.is_dir():
+        source_prefix = input_path.name
+    else:
+        source_prefix = input_path.parent.name
+    prefix = sanitize_prefix(prefix or source_prefix)
+    output_dir = output_dir.resolve()
+    if input_path.is_dir() and output_dir == input_path:
+        emit_error("输出目录不能和输入目录相同，请换一个输出目录。")
+        return 1
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        probe_fd, probe_path = _create_temp_file(
+            output_dir, prefix=".write_check_", suffix=""
+        )
+        os.close(probe_fd)
+        probe_path.unlink(missing_ok=True)
+    except OSError as exc:
+        emit_error(str(exc))
+        return 1
+
+    report_progress(0, 0, "正在扫描文件")
+    files, skipped_dirs = collect_files(
+        input_path,
+        output_dir,
+        recursive,
+        include_thumbnails,
+        exclude_dirs or [],
+    )
+    if input_path.is_dir():
+        files = filter_qq_system_resources(input_path, files)
+    base_dir = input_path if input_path.is_dir() else input_path.parent
+
+    items: list[dict] = []
+    previews: list[tuple[str, Image.Image]] = []
+    seen_bytes: dict[str, str] = {}
+    seen_pixels: dict[str, str] = {}
+    state_lock = threading.Lock()
+    progress_lock = threading.Lock()
+    completed_count = 0
+    if workers and workers > 0:
+        worker_count = workers
+    else:
+        worker_count = min(4, max(1, os.cpu_count() or 1))
+    chunk_size = max(1, worker_count * 4)
+    stats = {
+        "scanned": len(files),
+        "converted": 0,
+        "copied_gif": 0,
+        "encoded": 0,
+        "duplicates": 0,
+        "failed": 0,
+        "unsupported": 0,
+        "skipped_directories": len(skipped_dirs),
+    }
+
+    emit(f"输入: {input_path}")
+    emit(f"输出: {output_dir}")
+    emit(f"待扫描文件: {len(files)}；跳过目录: {len(skipped_dirs)}")
+    report_progress(0, len(files), "准备扫描文件")
+
+    def progress_done() -> int:
+        with progress_lock:
+            return completed_count
+
+    def advance_progress(rel: str) -> None:
+        nonlocal completed_count
+        with progress_lock:
+            completed_count += 1
+            done = completed_count
+        report_progress(done, len(files), rel)
+
+    def process_one(
+        position: int, source: Path
+    ) -> tuple[Optional[dict], Optional[tuple[str, Image.Image]]]:
+        try:
+            rel = source.relative_to(base_dir).as_posix()
+        except ValueError:
+            rel = source.name
+        if is_cancelled():
+            return None, None
+        report_progress(progress_done(), len(files), rel)
+        fmt = sniff_format(source)
+        if fmt is None:
+            item = {
+                "status": "unsupported",
+                "source": str(source),
+                "source_rel": rel,
+                "error": "无法识别的图片格式（脚本不处理微信 4.x 加密库 / QQ marketface 等专有格式）",
+            }
+            emit(f"[{position}/{len(files)}] 跳过（不支持）: {rel}")
+            advance_progress(rel)
+            return item, None
+
+        source_hash: Optional[str] = None
+        pixel_hash: Optional[str] = None
+        reserved = False
+        output_name = ""
+        output_path: Optional[Path] = None
+        try:
+            source_hash = sha256_file(source)
+            if not keep_duplicates:
+                with state_lock:
+                    duplicate_of = seen_bytes.get(source_hash)
+                if duplicate_of:
+                    item = {
+                        "status": "duplicate",
+                        "source": str(source),
+                        "source_rel": rel,
+                        "source_format": fmt,
+                        "sha256": source_hash,
+                        "matched_by": "bytes",
+                        "duplicate_of": duplicate_of,
+                    }
+                    emit(f"[{position}/{len(files)}] 重复（字节）: {rel} == {duplicate_of}")
+                    advance_progress(rel)
+                    return item, None
+
+            frames, durations, loop, truncated, (width, height) = read_frames(
+                source, max_frames=max_frames
+            )
+            pixel_hash = pixel_fingerprint(frames, durations, loop)
+            with state_lock:
+                duplicate_of = None
+                matched_by = ""
+                if not keep_duplicates:
+                    if source_hash in seen_bytes:
+                        duplicate_of = seen_bytes[source_hash]
+                        matched_by = "bytes"
+                    elif pixel_hash in seen_pixels:
+                        duplicate_of = seen_pixels[pixel_hash]
+                        matched_by = "pixels"
+                if duplicate_of is None:
+                    output_name = f"{prefix}_{position:04d}_{source_hash[:8]}.gif"
+                    output_path = output_dir / output_name
+                    if not keep_duplicates:
+                        seen_bytes[source_hash] = output_name
+                        seen_pixels[pixel_hash] = output_name
+                        reserved = True
+
+            if duplicate_of is not None:
+                item = {
+                    "status": "duplicate",
+                    "source": str(source),
+                    "source_rel": rel,
+                    "source_format": fmt,
+                    "sha256": source_hash,
+                    "matched_by": matched_by,
+                    "duplicate_of": duplicate_of,
+                }
+                if matched_by == "pixels":
+                    item["pixel_sha256"] = pixel_hash
+                label = "字节" if matched_by == "bytes" else "像素"
+                emit(f"[{position}/{len(files)}] 重复（{label}）: {rel} == {duplicate_of}")
+                advance_progress(rel)
+                return item, None
+
+            assert output_path is not None
+            if fmt == "gif" and not truncated:
+                copy_file_atomic(source, output_path)
+                action = "copied"
+            else:
+                save_gif(frames, durations, loop, output_path)
+                action = "encoded"
+
+            item = {
+                "status": "converted",
+                "action": action,
+                "source": str(source),
+                "source_rel": rel,
+                "source_format": fmt,
+                "source_bytes": source.stat().st_size,
+                "output_path": str(output_path),
+                "output_file": output_name,
+                "output_bytes": output_path.stat().st_size,
+                "sha256": source_hash,
+                "pixel_sha256": pixel_hash,
+                "width": width,
+                "height": height,
+                "frames": len(frames),
+                "is_animated": len(frames) > 1,
+                "total_duration_ms": sum(durations),
+                "loop": loop,
+                "truncated": truncated,
+            }
+            preview = (output_name, frames[0].copy()) if make_preview else None
+            trunc = "（截断）" if truncated else ""
+            emit(
+                f"[{position}/{len(files)}] OK [{fmt}] {rel} -> "
+                f"{output_name} ({len(frames)} 帧{trunc})"
+            )
+            advance_progress(rel)
+            return item, preview
+        except Exception as exc:  # keep batch going on a bad file
+            if reserved and output_name:
+                with state_lock:
+                    if source_hash is not None and seen_bytes.get(source_hash) == output_name:
+                        del seen_bytes[source_hash]
+                    if pixel_hash is not None and seen_pixels.get(pixel_hash) == output_name:
+                        del seen_pixels[pixel_hash]
+            item = {
+                "status": "failed",
+                "source": str(source),
+                "source_rel": rel,
+                "source_format": fmt,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            emit(f"[{position}/{len(files)}] 失败: {rel} ({type(exc).__name__}: {exc})")
+            advance_progress(rel)
+            return item, None
+
+    cancelled = False
+    with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="sticker") as executor:
+        for start in range(0, len(files), chunk_size):
+            if is_cancelled():
+                cancelled = True
+                break
+            chunk: list[tuple[int, Path]] = [
+                (position, files[position - 1])
+                for position in range(start + 1, min(start + chunk_size, len(files)) + 1)
+            ]
+            results = list(executor.map(lambda pair: process_one(pair[0], pair[1]), chunk))
+            for item, preview in results:
+                if item is None:
+                    continue
+                items.append(item)
+                status = item["status"]
+                if status == "converted":
+                    stats["converted"] += 1
+                    if item.get("action") == "copied":
+                        stats["copied_gif"] += 1
+                    else:
+                        stats["encoded"] += 1
+                elif status == "duplicate":
+                    stats["duplicates"] += 1
+                elif status == "failed":
+                    stats["failed"] += 1
+                elif status == "unsupported":
+                    stats["unsupported"] += 1
+                if preview is not None and len(previews) < MAX_PREVIEW_ITEMS:
+                    previews.append(preview)
+            if is_cancelled():
+                cancelled = True
+                break
+
+    manifest = {
+        "schema": "sticker-gif-converter/1",
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "cancelled": cancelled,
+        "input": str(input_path),
+        "output": str(output_dir),
+        "options": {
+            "prefix": prefix,
+            "recursive": recursive,
+            "include_thumbnails": include_thumbnails,
+            "exclude_dirs": exclude_dirs or [],
+            "keep_duplicates": keep_duplicates,
+            "max_frames": max_frames,
+            "workers": worker_count,
+        },
+        "stats": stats,
+        "items": items,
+    }
+    (output_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    write_report(output_dir / "report.txt", manifest)
+    if make_preview and previews:
+        build_preview(previews, output_dir / "preview.png")
+        manifest["preview"] = "preview.png"
+        (output_dir / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    emit("")
+    emit(
+        f"{'已停止' if cancelled else '完成'}：转换 {stats['converted']}，重复 {stats['duplicates']}，"
+        f"失败 {stats['failed']}，不支持 {stats['unsupported']}"
+    )
+    emit(f"报告: {output_dir / 'report.txt'}")
+    if make_preview and previews:
+        emit(f"预览: {output_dir / 'preview.png'}")
+    if not cancelled:
+        report_progress(len(files), len(files), "")
+    return 0 if (stats["converted"] or stats["duplicates"]) else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="把 QQ / 微信表情缓存批量转换为 GIF（只读输入，不修改客户端目录）",
+    )
+    parser.add_argument("input", type=Path, help="输入文件夹或单个文件")
+    parser.add_argument(
+        "-o", "--output", type=Path, default=None,
+        help="输出文件夹；默认在输入旁边生成 <名称>_gif",
+    )
+    parser.add_argument(
+        "--prefix", default=None,
+        help="输出文件名前缀；默认取输入文件夹名（非 ASCII 字符替换为 sticker）",
+    )
+    parser.add_argument(
+        "--no-recursive", action="store_true", help="只扫描输入文件夹第一层",
+    )
+    parser.add_argument(
+        "--include-thumbnails", action="store_true",
+        help="默认跳过 Thumb/Preview 目录；加上后也处理它们",
+    )
+    parser.add_argument(
+        "--exclude-dir", action="append", default=[],
+        help="额外跳过指定目录名（可重复）",
+    )
+    parser.add_argument(
+        "--keep-duplicates", action="store_true",
+        help="不去重，全部转换",
+    )
+    parser.add_argument(
+        "--max-frames", type=int, default=0,
+        help="每个动图最多保留多少帧（0=不限制）",
+    )
+    parser.add_argument(
+        "--workers", type=int, default=0,
+        help="并发转换线程数（0=自动，最多 4）",
+    )
+    parser.add_argument(
+        "--no-preview", action="store_true", help="不生成 preview.png",
+    )
+    parser.add_argument("-q", "--quiet", action="store_true", help="只打印最终汇总")
+    return parser
+
+
+def main(argv: Optional[Iterable[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.max_frames < 0:
+        parser.error("--max-frames 不能为负数")
+    if args.workers < 0:
+        parser.error("--workers 不能为负数")
+    output = args.output or default_output_path(args.input)
+    try:
+        return process(
+            args.input,
+            output,
+            prefix=args.prefix,
+            recursive=not args.no_recursive,
+            include_thumbnails=args.include_thumbnails,
+            exclude_dirs=args.exclude_dir,
+            keep_duplicates=args.keep_duplicates,
+            max_frames=args.max_frames,
+            make_preview=not args.no_preview,
+            quiet=args.quiet,
+            workers=args.workers,
+        )
+    except KeyboardInterrupt:
+        print("\n已中断。", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"错误：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
