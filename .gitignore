@@ -1,0 +1,21 @@
+# 输出与缓存
+output/
+__pycache__/
+*.pyc
+*.pyo
+settings.json
+*.log
+
+# 构建产物
+build/
+dist/
+*.spec
+_inno-setup/
+inno_setup/
+release/
+
+# 本地生成的可执行文件和压缩包
+表情转换.exe
+*.zip
+*.tmp
+.tmp_*
