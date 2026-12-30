@@ -43,11 +43,12 @@
 
 请前往 [Releases](https://github.com/StarFall0220/emoji-converter/releases/latest) 下载最新版：
 
-- **安装版**：`表情转换-Setup-1.7.0.exe`
+- **安装版**：`emoji-converter-Setup-1.7.0.exe`
   - 中文安装向导，默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\表情转换`
   - 可选创建桌面快捷方式，带开始菜单快捷方式和卸载项
-- **绿色版**：`表情转换-Portable-1.7.0.zip`
+- **绿色版**：`emoji-converter-Portable-1.7.0.zip`
   - 解压后运行 `表情转换\表情转换.exe`
+- **源码包**：`emoji-converter-Source-1.7.0.zip`
 - 不需要单独安装 Python
 
 > 建议把程序放在有写入权限的普通文件夹中运行；不要放在 `Program Files` 或只读目录。
