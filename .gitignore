@@ -19,3 +19,5 @@ release/
 *.zip
 *.tmp
 .tmp_*
+*.dpapi
+qq_order_key*

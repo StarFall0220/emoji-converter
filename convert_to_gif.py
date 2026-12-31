@@ -22,6 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+import client_order as client_orders
+
 try:
     from PIL import Image, ImageDraw, ImageFont
 except ImportError:
@@ -266,6 +268,30 @@ def _best_variant(paths: list[Path]) -> Path:
         return pixel_area, size, len(path.name)
 
     return max(paths, key=score)
+
+
+def _apply_client_panel_order(
+    files: list[Path], ranks: dict[str, int]
+) -> tuple[list[Path], int]:
+    """Put files in the client panel order, keeping unmatched files at the end.
+
+    Returns (ordered_files, matched_count). Missing panel data never removes a
+    file from the conversion; it only changes its position.
+    """
+    ranked: list[tuple[int, tuple, Path]] = []
+    unmatched: list[Path] = []
+    for path in files:
+        md5 = client_orders.favorite_md5_from_path(path)
+        rank = ranks.get(md5) if md5 else None
+        if rank is None:
+            unmatched.append(path)
+        else:
+            ranked.append((rank, _natural_sort_key(path.name), path))
+    if not ranked:
+        return files, 0
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    unmatched.sort(key=lambda path: _natural_sort_key(path.name))
+    return [item[2] for item in ranked] + unmatched, len(ranked)
 
 
 def _duration_to_ms(value: object) -> int:
@@ -571,6 +597,7 @@ def write_report(path: Path, manifest: dict) -> None:
         f"生成时间: {manifest['generated_at']}",
         f"输入: {manifest['input']}",
         f"输出: {manifest['output']}",
+        f"排序方式: {manifest.get('order', {}).get('label', '来源文件名自然顺序')}",
         "",
         f"扫描文件: {stats['scanned']}",
         f"成功转换: {stats['converted']}（其中直接复制 GIF: {stats['copied_gif']}，重新编码: {stats['encoded']}）",
@@ -617,6 +644,7 @@ def process(
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
     cancel_event: Optional[Any] = None,
     workers: int = 0,
+    use_client_order: bool = True,
 ) -> int:
     warnings.simplefilter("ignore", Image.DecompressionBombWarning)
     emit_lock = threading.Lock()
@@ -679,6 +707,68 @@ def process(
     if input_path.is_dir():
         files = filter_qq_system_resources(input_path, files)
     base_dir = input_path if input_path.is_dir() else input_path.parent
+
+    order_info: dict[str, Any] = {
+        "mode": "natural-filename",
+        "status": "filename",
+        "label": "来源文件名自然顺序",
+        "matched": 0,
+        "total": len(files),
+    }
+    if input_path.is_dir() and use_client_order:
+        order_db = client_orders.find_qq_favorite_db(input_path)
+        if order_db is not None:
+            report_progress(0, len(files), "正在读取 QQ 收藏面板顺序…")
+            emit("[排序] 正在读取 QQ 收藏面板顺序…")
+            try:
+                panel_order = client_orders.read_qq_client_order(
+                    input_path, log=emit, cancel_event=cancel_event
+                )
+            except client_orders.ClientOrderCancelled:
+                panel_order = None
+                order_info.update(
+                    status="cancelled",
+                    label="来源文件名自然顺序（已停止读取 QQ 面板顺序）",
+                )
+                emit("[排序] 已停止读取 QQ 收藏面板顺序。")
+            except client_orders.ClientOrderUnavailable as exc:
+                panel_order = None
+                order_info.update(
+                    status="fallback",
+                    label="来源文件名自然顺序（QQ 面板顺序未读取）",
+                    message=str(exc),
+                )
+                emit(f"[排序] 无法读取 QQ 收藏面板顺序：{exc}")
+                emit("[排序] 本次按来源文件名自然顺序输出。")
+            if panel_order is not None:
+                original_count = len(files)
+                ordered, matched = _apply_client_panel_order(files, panel_order.ranks)
+                if matched:
+                    files = ordered
+                    unmatched = original_count - matched
+                    order_info.update(
+                        mode=panel_order.kind,
+                        status="client-panel",
+                        label=panel_order.label,
+                        matched=matched,
+                        total=original_count,
+                    )
+                    if unmatched:
+                        order_info["message"] = (
+                            f"有 {unmatched} 个文件不在当前 QQ 收藏面板中，已排在最后。"
+                        )
+                        emit(f"[排序] {order_info['message']}")
+                    emit(
+                        f"[排序] 已按 QQ 收藏面板顺序排列：匹配 {matched}/{original_count} 个文件。"
+                    )
+                else:
+                    order_info.update(
+                        status="fallback",
+                        label="来源文件名自然顺序（QQ 面板顺序未匹配）",
+                        message="QQ 收藏面板中的表情文件与来源目录中的文件没有匹配项。",
+                    )
+                    emit("[排序] QQ 收藏面板顺序与来源文件没有匹配项，本次按文件名顺序输出。")
+            report_progress(0, len(files), "准备扫描文件")
 
     items: list[dict] = []
     previews: list[tuple[str, Image.Image]] = []
@@ -906,8 +996,10 @@ def process(
             "keep_duplicates": keep_duplicates,
             "max_frames": max_frames,
             "workers": worker_count,
-            "source_order": "natural-filename",
+            "source_order": order_info["mode"],
+            "use_client_order": use_client_order,
         },
+        "order": order_info,
         "stats": stats,
         "items": items,
     }
@@ -923,6 +1015,9 @@ def process(
         )
 
     emit("")
+    emit(f"排序方式: {order_info['label']}")
+    if order_info.get("message"):
+        emit(f"排序提示: {order_info['message']}")
     emit(
         f"{'已停止' if cancelled else '完成'}：转换 {stats['converted']}，重复 {stats['duplicates']}，"
         f"失败 {stats['failed']}，不支持 {stats['unsupported']}"
@@ -974,6 +1069,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--no-preview", action="store_true", help="不生成 preview.png",
     )
+    parser.add_argument(
+        "--filename-order", action="store_true",
+        help="不使用 QQ 收藏面板顺序，只按来源文件名自然顺序输出",
+    )
     parser.add_argument("-q", "--quiet", action="store_true", help="只打印最终汇总")
     return parser
 
@@ -999,6 +1098,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             make_preview=not args.no_preview,
             quiet=args.quiet,
             workers=args.workers,
+            use_client_order=not args.filename_order,
         )
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)

@@ -1301,6 +1301,7 @@ class StickerConverterApp:
         self.var_skip_thumbs = tk.BooleanVar(value=True)
         self.var_preview = tk.BooleanVar(value=True)
         self.var_recursive = tk.BooleanVar(value=True)
+        self.var_client_order = tk.BooleanVar(value=True)
 
         self._make_layout()
         self._build_log_window()
@@ -1554,7 +1555,7 @@ class StickerConverterApp:
         ).pack(side="bottom", pady=(0, px(2)))
 
         tk.Label(
-            outer, text="只读取本地文件 · 自动跳过重复和缩略图 · 自动记住上次设置",
+            outer, text="只在本机处理 · 自动跳过重复和缩略图 · 自动记住上次设置",
             font=(ff, 8), bg=BG, fg=SUBTLE,
         ).pack(pady=(px(6), 0))
 
@@ -1575,7 +1576,7 @@ class StickerConverterApp:
             font_size=9, bg=BG,
         )
         close_btn.pack(side="right")
-        card = RoundedCard(container, height=330)
+        card = RoundedCard(container, height=405)
         card.pack(fill="both", expand=True, pady=(px(10), 0))
         ob = card.body
         self.switches: list[ToggleSwitch] = []
@@ -1585,6 +1586,11 @@ class StickerConverterApp:
             ("跳过缩略图", "忽略 Thumb / Preview 等缩略图目录", self.var_skip_thumbs),
             ("生成预览", "输出 preview.png，方便快速查看效果", self.var_preview),
             ("递归子目录", "扫描来源目录下的所有子文件夹", self.var_recursive),
+            (
+                "读取 QQ 收藏面板顺序",
+                "首次需 QQ 登录；读取收藏排序并安全缓存",
+                self.var_client_order,
+            ),
         ]
         for idx, (title, desc, var) in enumerate(option_defs):
             row = tk.Frame(ob, bg=CARD, height=px(54))
@@ -1612,7 +1618,11 @@ class StickerConverterApp:
             ob, text="微信：仅支持 3.9.x 及更早的 3.x 版本；微信 4.x 暂无法直接转换",
             font=(ff, 8), bg=CARD, fg=WARN, anchor="w",
         ).pack(anchor="w", pady=(px(10), 0))
-        win.geometry(f"{px(520)}x{px(430)}")
+        tk.Label(
+            ob, text="QQ 排序密钥用 Windows DPAPI 加密，仅当前 Windows 用户可解密",
+            font=(ff, 8), bg=CARD, fg=MUTED, anchor="w",
+        ).pack(anchor="w", pady=(px(3), 0))
+        win.geometry(f"{px(520)}x{px(470)}")
         win.protocol("WM_DELETE_WINDOW", win.withdraw)
         self.settings_window = win
 
@@ -1780,6 +1790,7 @@ class StickerConverterApp:
             "skip_thumbs": bool(self.var_skip_thumbs.get()),
             "preview": bool(self.var_preview.get()),
             "recursive": bool(self.var_recursive.get()),
+            "client_order": bool(self.var_client_order.get()),
         }
         for path in self._settings_candidates():
             try:
@@ -1810,6 +1821,7 @@ class StickerConverterApp:
                 ("skip_thumbs", self.var_skip_thumbs),
                 ("preview", self.var_preview),
                 ("recursive", self.var_recursive),
+                ("client_order", self.var_client_order),
             ):
                 if key in data:
                     var.set(bool(data[key]))
@@ -2064,6 +2076,7 @@ class StickerConverterApp:
             "skip_thumbs": bool(self.var_skip_thumbs.get()),
             "preview": bool(self.var_preview.get()),
             "recursive": bool(self.var_recursive.get()),
+            "client_order": bool(self.var_client_order.get()),
         }
         worker = threading.Thread(
             target=self._worker,
@@ -2091,6 +2104,7 @@ class StickerConverterApp:
                 log_callback=on_log,
                 progress_callback=on_progress,
                 cancel_event=cancel_event,
+                use_client_order=options["client_order"],
             )
             self.queue.put(("done", code, None))
         except Exception as exc:
@@ -2221,6 +2235,18 @@ class StickerConverterApp:
                 text=f"成功转换 {converted} 个 GIF，重复跳过 {duplicates} 个。输出已准备好。"
             )
             self.progress_text.configure(text=f"完成 · 共扫描 {scanned} 个文件")
+        order_info = manifest.get("order", {}) if manifest else {}
+        if (
+            not was_cancelled
+            and (converted > 0 or duplicates > 0)
+            and order_info.get("status") == "fallback"
+        ):
+            self._set_status("转换完成 · 文件名排序", WARN, WARN_BG)
+            self.hero_title.configure(text="转换完成，但未读取 QQ 收藏顺序")
+            self.hero_sub.configure(
+                text="本次已按来源文件名排序输出。请确认 QQ 已登录并打开过表情面板，详情见日志。"
+            )
+            self.progress_text.configure(text="QQ 面板顺序未读取 · 已按文件名完成")
         if self.output_path is not None:
             self.open_out_btn.set_enabled(self.output_path.exists())
             self.open_preview_btn.set_enabled((self.output_path / "preview.png").exists())

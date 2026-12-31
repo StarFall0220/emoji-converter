@@ -143,6 +143,69 @@ class ConvertTests(unittest.TestCase):
             ],
         )
 
+    def test_qq_panel_order_controls_output_numbering(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "personal_emoji"
+            src.mkdir()
+            names = ["A" * 32 + ".jpg", "B" * 32 + ".jpg", "C" * 32 + ".jpg"]
+            for index, name in enumerate(names):
+                Image.new("RGB", (12, 12), (30 * index, 80, 160)).save(
+                    src / name, format="PNG"
+                )
+            panel = app.client_orders.ClientPanelOrder(
+                kind="qq-client-panel",
+                label="QQ 收藏面板顺序",
+                ranks={"C" * 32: 0, "A" * 32: 1, "B" * 32: 2},
+            )
+            out = root / "out"
+            with mock.patch.object(
+                app.client_orders, "find_qq_favorite_db", return_value=root / "emoji.db"
+            ), mock.patch.object(
+                app.client_orders, "read_qq_client_order", return_value=panel
+            ):
+                code = app.process(src, out, quiet=True, make_preview=False)
+            self.assertEqual(code, 0)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [item["source_rel"] for item in manifest["items"]],
+                [f"C{'C' * 31}.jpg", f"A{'A' * 31}.jpg", f"B{'B' * 31}.jpg"],
+            )
+            self.assertEqual(manifest["options"]["source_order"], "qq-client-panel")
+            self.assertEqual(manifest["order"]["status"], "client-panel")
+            self.assertEqual(manifest["order"]["matched"], 3)
+
+    def test_qq_panel_failure_marks_filename_fallback(self):
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "personal_emoji"
+            src.mkdir()
+            for name in ("b.jpg", "a.jpg"):
+                Image.new("RGB", (12, 12), (30, 80, 160)).save(src / name, format="PNG")
+            out = root / "out"
+            with mock.patch.object(
+                app.client_orders, "find_qq_favorite_db", return_value=root / "emoji.db"
+            ), mock.patch.object(
+                app.client_orders,
+                "read_qq_client_order",
+                side_effect=app.client_orders.ClientOrderUnavailable("QQ 未运行"),
+            ):
+                code = app.process(src, out, quiet=True, make_preview=False)
+            self.assertEqual(code, 0)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [item["source_rel"] for item in manifest["items"]],
+                ["a.jpg", "b.jpg"],
+            )
+            self.assertEqual(manifest["order"]["status"], "fallback")
+            self.assertIn("QQ 未运行", manifest["order"]["message"])
+
     def test_apng_to_animated_gif_keeps_frames_and_durations(self):
         import tempfile
 
