@@ -86,6 +86,63 @@ class ConvertTests(unittest.TestCase):
             self.assertEqual(manifest["stats"]["converted"], 1)
             self.assertEqual(manifest["items"][0]["source_format"], "png")
 
+    def test_natural_filename_order_controls_output_numbering(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "sticker_pack"
+            src.mkdir()
+            for name, color in (
+                ("表情10.png", (10, 200, 30)),
+                ("表情2.png", (20, 40, 200)),
+                ("表情1.png", (200, 30, 40)),
+            ):
+                Image.new("RGB", (12, 12), color).save(src / name)
+            out = root / "out"
+            result = self.run_cli(src, "-o", str(out), "--no-preview")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                [item["source_rel"] for item in manifest["items"]],
+                ["表情1.png", "表情2.png", "表情10.png"],
+            )
+            for position, item in enumerate(manifest["items"], 1):
+                self.assertTrue(
+                    item["output_file"].startswith(
+                        f"sticker_pack_{position:04d}_"
+                    )
+                )
+            self.assertEqual(
+                manifest["options"]["source_order"], "natural-filename"
+            )
+            first_gif = out / manifest["items"][0]["output_file"]
+            with Image.open(first_gif) as image:
+                self.assertGreater(image.convert("RGB").getpixel((6, 6))[0], 150)
+
+    def test_natural_sort_handles_text_and_numbers(self):
+        names = [
+            "sticker10.png",
+            "Sticker2.png",
+            "sticker1.png",
+            "sticker02.png",
+            "pack10_2.png",
+            "pack2_10.png",
+            "pack2_2.png",
+        ]
+        self.assertEqual(
+            sorted(names, key=app._natural_sort_key),
+            [
+                "pack2_2.png",
+                "pack2_10.png",
+                "pack10_2.png",
+                "sticker1.png",
+                "sticker02.png",
+                "Sticker2.png",
+                "sticker10.png",
+            ],
+        )
+
     def test_apng_to_animated_gif_keeps_frames_and_durations(self):
         import tempfile
 

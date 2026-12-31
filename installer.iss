@@ -1,6 +1,6 @@
 ﻿; 表情转换 安装程序脚本（Inno Setup 6）
 #define MyAppName "表情转换"
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "1.7.1"
 #define MyAppExeName "表情转换.exe"
 
 [Setup]
@@ -20,7 +20,7 @@ WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesAllowed=x64compatible
-VersionInfoVersion=1.7.0.0
+VersionInfoVersion=1.7.1.0
 VersionInfoDescription=表情转换 安装程序
 VersionInfoProductName=表情转换
 VersionInfoCompany=表情转换

@@ -118,6 +118,24 @@ def sanitize_prefix(name: str) -> str:
     return (cleaned or "sticker")[:32]
 
 
+def _natural_sort_key(value: str) -> tuple:
+    """Sort names the way sticker packs are numbered (1, 2, 10, not 1, 10, 2).
+
+    Case-insensitive with a deterministic tie-breaker, and pure Python so the
+    result is the same on Windows, Linux and macOS.
+    """
+    folded = value.casefold()
+    chunks = re.split(r"([0-9]+)", folded)
+    return (
+        tuple(
+            (1, int(chunk)) if chunk.isdigit() else (0, chunk)
+            for chunk in chunks
+        ),
+        folded,
+        value,
+    )
+
+
 def default_output_path(input_path: Path) -> Path:
     resolved = input_path.resolve()
     return resolved.parent / f"{resolved.name}_gif"
@@ -130,7 +148,7 @@ def collect_files(
     include_thumbnails: bool,
     exclude_dirs: list[str],
 ) -> tuple[list[Path], list[str]]:
-    """Return input files in stable order and the directories we skipped."""
+    """Return input files in natural order and the directories we skipped."""
     if input_path.is_file():
         return [input_path], []
     excluded = {d.casefold() for d in exclude_dirs}
@@ -145,7 +163,9 @@ def collect_files(
         print(f"[警告] 无法读取目录 {error.filename}: {error}", file=sys.stderr)
 
     if not recursive:
-        candidates = sorted(input_path.iterdir(), key=lambda p: p.name.casefold())
+        candidates = sorted(
+            input_path.iterdir(), key=lambda p: _natural_sort_key(p.name)
+        )
         return [
             p for p in candidates
             if p.is_file() and not _is_ignored_metadata(p)
@@ -154,7 +174,7 @@ def collect_files(
     for root, dirs, names in os.walk(input_path, onerror=on_walk_error):
         root_path = Path(root)
         kept_dirs = []
-        for d in sorted(dirs, key=str.casefold):
+        for d in sorted(dirs, key=_natural_sort_key):
             candidate = (root_path / d).resolve()
             if d.startswith(".") or d.casefold() in excluded:
                 skipped_dirs.append(str((root_path / d).relative_to(input_path)))
@@ -164,11 +184,13 @@ def collect_files(
                 continue
             kept_dirs.append(d)
         dirs[:] = kept_dirs
-        for name in sorted(names, key=str.casefold):
+        for name in sorted(names, key=_natural_sort_key):
             path = root_path / name
             if path.is_file() and not _is_ignored_metadata(path):
                 files.append(path)
-    files.sort(key=lambda p: p.relative_to(input_path).as_posix().casefold())
+    files.sort(
+        key=lambda p: _natural_sort_key(p.relative_to(input_path).as_posix())
+    )
     return files, skipped_dirs
 
 
@@ -219,7 +241,9 @@ def filter_qq_system_resources(input_path: Path, files: list[Path]) -> list[Path
             selected.append(_best_variant(candidates))
     # keep any files outside the standard id/variant/file layout
     selected.extend(others)
-    selected.sort(key=lambda p: p.relative_to(input_path).as_posix().casefold())
+    selected.sort(
+        key=lambda p: _natural_sort_key(p.relative_to(input_path).as_posix())
+    )
     return selected
 
 
@@ -882,6 +906,7 @@ def process(
             "keep_duplicates": keep_duplicates,
             "max_frames": max_frames,
             "workers": worker_count,
+            "source_order": "natural-filename",
         },
         "stats": stats,
         "items": items,

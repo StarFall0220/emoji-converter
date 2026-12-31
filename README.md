@@ -8,7 +8,7 @@
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-blue)](#)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](#)
-[![Version](https://img.shields.io/badge/release-v1.7.0-3B5BDB)](#)
+[![Version](https://img.shields.io/badge/release-v1.7.1-3B5BDB)](#)
 [![Latest Release](https://img.shields.io/github/v/release/StarFall0220/emoji-converter)](https://github.com/StarFall0220/emoji-converter/releases/latest)
 
 ## 功能特性
@@ -23,6 +23,7 @@
 - **高分屏 DPI 感知**：Windows 125% / 150% 缩放下仍保持文字和图形清晰
 - **进度与结果**：实时进度条、已转换 / 重复 / 失败 / 不支持统计
 - **结果快捷操作**：一键打开输出文件夹、查看预览图、报告和日志
+- **保持原始编号顺序**：按来源文件名自然排序（`1、2、10`，不会变成 `1、10、2`），输出编号、预览和报告顺序一致
 - **高质量 GIF 编码**：逐帧自适应 255/256 色最优调色板，保持原始分辨率
 - **本地优先**：不上传文件、不修改 QQ / 微信缓存目录
 
@@ -43,12 +44,12 @@
 
 请前往 [Releases](https://github.com/StarFall0220/emoji-converter/releases/latest) 下载最新版：
 
-- **安装版**：`emoji-converter-Setup-1.7.0.exe`
+- **安装版**：`emoji-converter-Setup-1.7.1.exe`
   - 中文安装向导，默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\表情转换`
   - 可选创建桌面快捷方式，带开始菜单快捷方式和卸载项
-- **绿色版**：`emoji-converter-Portable-1.7.0.zip`
+- **绿色版**：`emoji-converter-Portable-1.7.1.zip`
   - 解压后运行 `表情转换\表情转换.exe`
-- **源码包**：`emoji-converter-Source-1.7.0.zip`
+- **源码包**：`emoji-converter-Source-1.7.1.zip`
 - 不需要单独安装 Python
 
 > 建议把程序放在有写入权限的普通文件夹中运行；不要放在 `Program Files` 或只读目录。
@@ -69,6 +70,10 @@
 - `preview.png`：前 120 张的首帧预览拼图
 - `report.txt`：中文转换报告
 - `manifest.json`：机器可读清单（路径、格式、尺寸、帧数、哈希、状态等）
+
+输出 GIF 的文件名带有按扫描顺序生成的四位编号（如 `prefix_0001_xxxxxxxx.gif`），在资源管理器中按名称排序时会保持同一顺序。
+
+> 排序依据是**来源文件名**：编号命名的小表情包会按 `1、2、10` 的自然顺序输出。QQ / 微信收藏面板里的排列（包括手动“移到最前”）保存在客户端的加密数据库中，缓存文件夹本身不包含这份顺序信息，程序目前不读取该数据库。
 
 ## 缓存目录在哪里
 
@@ -156,7 +161,7 @@ python sticker_gif_gui.py
 python -m unittest discover -s tests -q
 ```
 
-当前覆盖 10 个自动化测试：格式嗅探、透明 PNG 转 GIF、APNG 帧时长、GIF 原样复制、去重、失败不中断、缩略图目录跳过、QQ 系统表情变体筛选、QQ 系统表情变体单份导出、临时文件权限失败快速返回。
+当前覆盖 12 个自动化测试：格式嗅探、透明 PNG 转 GIF、APNG 帧时长、GIF 原样复制、去重、失败不中断、缩略图目录跳过、QQ 系统表情变体筛选、QQ 系统表情变体单份导出、临时文件权限失败快速返回、自然排序和输出编号顺序。
 
 ### 构建 Windows 可执行文件
 
@@ -174,7 +179,7 @@ pyinstaller --noconfirm --clean --windowed --onefile --runtime-tmpdir . `
 ISCC.exe installer.iss
 ```
 
-生成：`release\表情转换-Setup-1.7.0.exe`
+生成：`release\表情转换-Setup-1.7.1.exe`
 
 ## 项目结构
 
