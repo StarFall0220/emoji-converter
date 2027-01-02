@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -59,6 +60,10 @@ ALPHA_THRESHOLD = 128
 DEFAULT_FRAME_MS = 100
 MIN_FRAME_MS = 20
 MAX_PREVIEW_ITEMS = 120
+COMPRESS_MAX_DIMENSION = 1024
+COMPRESS_MAX_BYTES = 1024 * 1024
+COMPRESS_COLOR_STEPS = (256, 128, 64, 32, 16)
+COMPRESS_FRAME_STEPS = (2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -359,10 +364,13 @@ def pixel_fingerprint(
 
 
 def _palette_from_frames(
-    frames: list[Image.Image], reserve_transparency: bool
+    frames: list[Image.Image],
+    reserve_transparency: bool,
+    colors: int = 256,
 ) -> bytes:
-    """Build one shared palette (255 or 256 colours) from sampled frames."""
-    max_colors = 255 if reserve_transparency else 256
+    """Build one shared palette from sampled frames."""
+    colors = max(2, min(256, int(colors)))
+    max_colors = colors - 1 if reserve_transparency else colors
     sample_count = min(len(frames), 24)
     if sample_count == 1:
         indices = [0]
@@ -389,86 +397,130 @@ def _palette_from_frames(
     palette = bytearray(768)
     usable = min(len(raw), max_colors * 3)
     palette[:usable] = bytes(raw[:usable])
+    # Fill unused entries with colour 0 so mapping them away later is lossless.
+    for index in range(max(1, max_colors), 256):
+        palette[index * 3 : index * 3 + 3] = palette[0:3]
     if reserve_transparency:
-        # Reserve index 255 for transparent pixels; duplicate colour 0 there so
-        # nearest-colour mapping never introduces an odd filler colour.
-        palette[255 * 3 : 256 * 3] = palette[0:3]
+        transparency_index = colors - 1
+        palette[transparency_index * 3 : transparency_index * 3 + 3] = palette[0:3]
     return bytes(palette)
 
 
 def _frames_to_gif_frames(
-    frames: list[Image.Image], palette_bytes: bytes, reserve_transparency: bool
+    frames: list[Image.Image],
+    palette_bytes: bytes,
+    reserve_transparency: bool,
+    colors: int = 256,
+    dither: Image.Dither = Image.Dither.FLOYDSTEINBERG,
 ) -> list[Image.Image]:
     palette_img = Image.new("P", (1, 1))
     palette_img.putpalette(palette_bytes)
-    dither = Image.Dither.FLOYDSTEINBERG
+    colors = max(2, min(256, int(colors)))
     converted: list[Image.Image] = []
     for frame in frames:
         p = frame.convert("RGB").quantize(
             palette=palette_img,
             dither=dither,
         )
+        if colors < 256:
+            # The palette image has 256 slots; unused slots are filler copies
+            # of colour 0. Point them back at colour 0 for a tiny local table.
+            p = p.point(lambda value: value if value < colors else 0)
         p.putpalette(palette_bytes)
         if reserve_transparency:
-            # Index 255 may be selected as a duplicate of colour 0; remap it to
-            # colour 0 for opaque pixels before marking real alpha pixels.
-            mask255 = p.point(lambda v: 255 if v == 255 else 0, mode="1")
-            p.paste(0, mask=mask255)
+            transparency_index = colors - 1
+            reserved_mask = p.point(
+                lambda value, index=transparency_index: 255 if value == index else 0,
+                mode="1",
+            )
+            p.paste(0, mask=reserved_mask)
             alpha = frame.getchannel("A")
             transparent_mask = alpha.point(
                 lambda a: 255 if a < ALPHA_THRESHOLD else 0, mode="1"
             )
-            p.paste(255, mask=transparent_mask)
+            p.paste(transparency_index, mask=transparent_mask)
             p.putpalette(palette_bytes)
         converted.append(p)
     return converted
 
 
-def _frame_to_paletted(frame: Image.Image, reserve_transparency: bool) -> Image.Image:
+def _frame_to_paletted(
+    frame: Image.Image,
+    reserve_transparency: bool,
+    colors: int = 256,
+    dither: Image.Dither = Image.Dither.FLOYDSTEINBERG,
+) -> tuple[Image.Image, Optional[int]]:
     """Quantize one frame with its own optimal 255/256-colour palette.
 
     Per-frame local palettes preserve many more colours than one shared
     palette across an animation, making gradients and multi-colour stickers
     visibly clearer.
     """
-    colors = 255 if reserve_transparency else 256
+    colors = max(2, min(256, int(colors)))
+    opaque_colors = colors - 1 if reserve_transparency else colors
     p = frame.convert("RGB").quantize(
-        colors=colors,
+        colors=max(1, opaque_colors),
         method=Image.Quantize.MEDIANCUT,
-        dither=Image.Dither.FLOYDSTEINBERG,
+        dither=dither,
     )
     palette = list(p.getpalette() or [])
     palette = (palette + [0] * (768 - len(palette)))[:768]
+    transparency_index: Optional[int] = None
     if reserve_transparency:
-        palette[255 * 3 : 256 * 3] = palette[0:3]
+        transparency_index = colors - 1
+        palette[transparency_index * 3 : transparency_index * 3 + 3] = palette[0:3]
         p.putpalette(palette)
-        mask255 = p.point(lambda v: 255 if v == 255 else 0, mode="1")
-        p.paste(0, mask=mask255)
+        # Quantizers normally stop at colors-1, but guard against a palette
+        # slot colliding with the reserved transparent index.
+        reserved_mask = p.point(
+            lambda value, index=transparency_index: 255 if value == index else 0,
+            mode="1",
+        )
+        p.paste(0, mask=reserved_mask)
         alpha = frame.getchannel("A")
         transparent_mask = alpha.point(
             lambda a: 255 if a < ALPHA_THRESHOLD else 0, mode="1"
         )
-        p.paste(255, mask=transparent_mask)
+        p.paste(transparency_index, mask=transparent_mask)
     p.putpalette(palette)
-    return p
+    return p, transparency_index
 
 
-def save_gif(
+def _encode_gif_bytes(
     frames: list[Image.Image],
     durations: list[int],
     loop: int,
-    output_path: Path,
-) -> None:
+    *,
+    colors: int = 256,
+    dither: bool = True,
+    optimize: bool = False,
+) -> bytes:
+    """Encode RGBA frames to GIF bytes without touching the output directory."""
+    if not frames:
+        raise ValueError("图片没有任何可解码的帧")
     has_transparency = any(
         frame.getchannel("A").getextrema()[0] < ALPHA_THRESHOLD for frame in frames
     )
-    gif_frames = [_frame_to_paletted(frame, has_transparency) for frame in frames]
+    dither_mode = (
+        Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE
+    )
+    gif_frames: list[Image.Image] = []
+    transparency_index: Optional[int] = None
+    for frame in frames:
+        paletted, index = _frame_to_paletted(
+            frame, has_transparency, colors=colors, dither=dither_mode
+        )
+        gif_frames.append(paletted)
+        if index is not None:
+            transparency_index = index
     save_kwargs: dict[str, object] = {
         "format": "GIF",
-        "optimize": False,
+        "optimize": optimize,
     }
     if has_transparency:
-        save_kwargs["transparency"] = 255
+        save_kwargs["transparency"] = (
+            transparency_index if transparency_index is not None else 255
+        )
     if len(gif_frames) > 1:
         save_kwargs.update(
             save_all=True,
@@ -479,15 +531,284 @@ def save_gif(
         )
     else:
         save_kwargs.update(disposal=2)
+    buffer = io.BytesIO()
+    gif_frames[0].save(buffer, **save_kwargs)
+    return buffer.getvalue()
 
+
+def _encode_gif_bytes_shared(
+    frames: list[Image.Image],
+    durations: list[int],
+    loop: int,
+    *,
+    colors: int = 256,
+    dither: bool = True,
+    optimize: bool = True,
+) -> bytes:
+    """Fast GIF encode using one palette sampled across all frames."""
+    if not frames:
+        raise ValueError("图片没有任何可解码的帧")
+    colors = max(2, min(256, int(colors)))
+    has_transparency = any(
+        frame.getchannel("A").getextrema()[0] < ALPHA_THRESHOLD for frame in frames
+    )
+    palette = _palette_from_frames(frames, has_transparency, colors)
+    gif_frames = _frames_to_gif_frames(
+        frames,
+        palette,
+        has_transparency,
+        colors=colors,
+        dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE,
+    )
+    save_kwargs: dict[str, object] = {
+        "format": "GIF",
+        "optimize": optimize,
+    }
+    if has_transparency:
+        save_kwargs["transparency"] = colors - 1
+    if len(gif_frames) > 1:
+        save_kwargs.update(
+            save_all=True,
+            append_images=gif_frames[1:],
+            duration=durations,
+            loop=loop,
+            disposal=2,
+        )
+    else:
+        save_kwargs.update(disposal=2)
+    buffer = io.BytesIO()
+    gif_frames[0].save(buffer, **save_kwargs)
+    return buffer.getvalue()
+
+
+def _write_gif_bytes(output_path: Path, payload: bytes) -> None:
     fd, tmp_path = _create_temp_file(output_path.parent, prefix=".tmp_", suffix=".gif")
     os.close(fd)
     try:
-        gif_frames[0].save(tmp_path, **save_kwargs)
+        tmp_path.write_bytes(payload)
         os.replace(tmp_path, output_path)
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+
+
+def save_gif(
+    frames: list[Image.Image],
+    durations: list[int],
+    loop: int,
+    output_path: Path,
+) -> None:
+    payload = _encode_gif_bytes(frames, durations, loop)
+    _write_gif_bytes(output_path, payload)
+
+
+def _scale_frames(
+    frames: list[Image.Image], max_dimension: int
+) -> list[Image.Image]:
+    max_dimension = max(1, int(max_dimension))
+    width, height = frames[0].size
+    longest = max(width, height)
+    if longest <= max_dimension:
+        return list(frames)
+    scale = max_dimension / float(longest)
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    return [frame.resize(size, Image.Resampling.LANCZOS) for frame in frames]
+
+
+def _thin_frames(
+    frames: list[Image.Image], durations: list[int], step: int
+) -> tuple[list[Image.Image], list[int]]:
+    """Keep every Nth frame and merge the dropped display time into the keeper."""
+    if step <= 1 or len(frames) <= 1:
+        return list(frames), list(durations)
+    picked: list[Image.Image] = []
+    merged: list[int] = []
+    for index in range(0, len(frames), step):
+        picked.append(frames[index])
+        merged.append(sum(durations[index : min(index + step, len(durations))]))
+    if len(picked) == 1:
+        merged = [0]
+    return picked, merged
+
+
+def save_gif_limited(
+    frames: list[Image.Image],
+    durations: list[int],
+    loop: int,
+    output_path: Path,
+    *,
+    max_dimension: int = COMPRESS_MAX_DIMENSION,
+    max_bytes: int = COMPRESS_MAX_BYTES,
+) -> dict[str, Any]:
+    """Encode a GIF that fits the QQ/WeChat custom-sticker compatibility box.
+
+    The longest side is capped first. If the GIF is still too large, the
+    encoder tries (in order) fewer palette colours, a lower frame rate with
+    merged durations, and finally smaller dimensions. The first candidate that
+    fits is kept. A single-frame fallback guarantees a bounded result.
+    """
+    if not frames:
+        raise ValueError("图片没有任何可解码的帧")
+    if max_bytes < 512:
+        raise ValueError("max_bytes 太小")
+    max_dimension = max(4, int(max_dimension))
+    source_width, source_height = frames[0].size
+    source_frames = len(frames)
+    source_duration_ms = sum(durations)
+    base_frames = _scale_frames(frames, max_dimension)
+    base_durations = list(durations)
+    base_limit = max(base_frames[0].size)
+    attempts = 0
+
+    def try_payload(
+        candidate_frames: list[Image.Image],
+        candidate_durations: list[int],
+        colors: int,
+        dither: bool,
+        step: int,
+        limit_used: int,
+    ) -> Optional[dict[str, Any]]:
+        nonlocal attempts
+        attempts += 1
+        payload = _encode_gif_bytes_shared(
+            candidate_frames,
+            candidate_durations,
+            loop,
+            colors=colors,
+            dither=dither,
+            optimize=True,
+        )
+        if len(payload) > max_bytes:
+            return None
+        _write_gif_bytes(output_path, payload)
+        output_width, output_height = candidate_frames[0].size
+        output_frames = len(candidate_frames)
+        reduced = bool(
+            (output_width, output_height) != (source_width, source_height)
+            or colors < 256
+            or not dither
+            or output_frames < source_frames
+            or step > 1
+        )
+        compression = {
+            "max_dimension": max_dimension,
+            "max_bytes": max_bytes,
+            "source_width": source_width,
+            "source_height": source_height,
+            "source_frames": source_frames,
+            "source_total_duration_ms": source_duration_ms,
+            "output_width": output_width,
+            "output_height": output_height,
+            "output_frames": output_frames,
+            "output_total_duration_ms": sum(candidate_durations),
+            "output_bytes": len(payload),
+            "colors": colors,
+            "dither": bool(dither),
+            "frame_step": step,
+            "limit_used": limit_used,
+            "attempts": attempts,
+            "reduced": reduced,
+        }
+        return {
+            "width": output_width,
+            "height": output_height,
+            "frames": output_frames,
+            "durations": list(candidate_durations),
+            "loop": loop if output_frames > 1 else 0,
+            "preview_frame": candidate_frames[0].copy(),
+            "compression": compression,
+        }
+
+    # 1) Preserve every frame, but first try full quality at the capped size,
+    # then progressively fewer colours without dithering.
+    for index, colors in enumerate(COMPRESS_COLOR_STEPS):
+        result = try_payload(
+            base_frames,
+            base_durations,
+            colors,
+            index == 0,
+            1,
+            base_limit,
+        )
+        if result is not None:
+            return result
+
+    # 2) Reduce dimensions while keeping every frame. This is often preferable
+    # to dropping animation frames for average stickers.
+    for factor in (0.8, 0.5):
+        limit = max(16, round(base_limit * factor))
+        if limit >= base_limit:
+            continue
+        dim_frames = _scale_frames(frames, limit)
+        for colors in (128, 64, 32, 16):
+            result = try_payload(
+                dim_frames, base_durations, colors, False, 1, limit
+            )
+            if result is not None:
+                return result
+
+    # 3) Thin animation frames. Durations are merged so playback speed is kept.
+    last_frames = base_frames
+    last_durations = base_durations
+    last_step = 1
+    if source_frames > 1:
+        for step in COMPRESS_FRAME_STEPS:
+            thinned, thinned_durations = _thin_frames(
+                base_frames, base_durations, step
+            )
+            if len(thinned) >= len(last_frames):
+                continue
+            last_frames = thinned
+            last_durations = thinned_durations
+            last_step = step
+            color_steps = (128, 64, 32, 16) if step <= 3 else (64, 32, 16)
+            for colors in color_steps:
+                result = try_payload(
+                    thinned,
+                    thinned_durations,
+                    colors,
+                    False,
+                    step,
+                    base_limit,
+                )
+                if result is not None:
+                    return result
+            if len(thinned) == 1:
+                break
+
+    # 4) Last staged attempt: shrink the already-thinned frames.
+    for factor in (0.35, 0.25, 0.18, 0.125, 0.09, 0.0625, 0.04):
+        limit = max(16, round(base_limit * factor))
+        if limit >= max(last_frames[0].size):
+            continue
+        dim_frames = _scale_frames(last_frames, limit)
+        for colors in (128, 64, 32, 16):
+            result = try_payload(
+                dim_frames,
+                last_durations,
+                colors,
+                False,
+                last_step,
+                limit,
+            )
+            if result is not None:
+                return result
+
+    # 5) Guaranteed bounded fallback: a single still frame at a small size.
+    for limit in (256, 128, 64, 32, 16, 8):
+        still_frames = _scale_frames([frames[0]], limit)
+        for colors in (256, 128, 64, 32, 16, 8):
+            result = try_payload(
+                still_frames,
+                [0],
+                colors,
+                False,
+                source_frames,
+                limit,
+            )
+            if result is not None:
+                return result
+    raise RuntimeError("无法将表情压缩到目标大小")
 
 
 def copy_file_atomic(source: Path, output_path: Path) -> None:
@@ -601,6 +922,7 @@ def write_report(path: Path, manifest: dict) -> None:
         "",
         f"扫描文件: {stats['scanned']}",
         f"成功转换: {stats['converted']}（其中直接复制 GIF: {stats['copied_gif']}，重新编码: {stats['encoded']}）",
+        f"压缩为微信/QQ 兼容尺寸: {stats.get('compressed', 0)}",
         f"重复跳过: {stats['duplicates']}",
         f"失败: {stats['failed']}",
         f"不支持: {stats['unsupported']}",
@@ -610,7 +932,15 @@ def write_report(path: Path, manifest: dict) -> None:
     ]
     for item in items:
         if item["status"] == "converted":
-            extra = "（已截断帧数）" if item.get("truncated") else ""
+            notes: list[str] = []
+            if item.get("truncated"):
+                notes.append("已截断帧数")
+            if item.get("compressed"):
+                notes.append(
+                    f"已压缩 {item.get('source_width')}x{item.get('source_height')}"
+                    f" → {item['width']}x{item['height']}"
+                )
+            extra = f"（{'；'.join(notes)}）" if notes else ""
             lines.append(
                 f"[{item['action']}] {item['source_rel']} -> {item['output_file']} "
                 f"[{item['source_format']}, {item['frames']} 帧, {item['width']}x{item['height']}]{extra}"
@@ -645,6 +975,7 @@ def process(
     cancel_event: Optional[Any] = None,
     workers: int = 0,
     use_client_order: bool = True,
+    compress_large: bool = False,
 ) -> int:
     warnings.simplefilter("ignore", Image.DecompressionBombWarning)
     emit_lock = threading.Lock()
@@ -790,6 +1121,7 @@ def process(
         "duplicates": 0,
         "failed": 0,
         "unsupported": 0,
+        "compressed": 0,
         "skipped_directories": len(skipped_dirs),
     }
 
@@ -895,12 +1227,79 @@ def process(
                 return item, None
 
             assert output_path is not None
-            if fmt == "gif" and not truncated:
-                copy_file_atomic(source, output_path)
-                action = "copied"
+            source_size = source.stat().st_size
+            compression_info: Optional[dict] = None
+            compressed = False
+            if compress_large:
+                oversized_gif_source = fmt == "gif" and (
+                    width > COMPRESS_MAX_DIMENSION
+                    or height > COMPRESS_MAX_DIMENSION
+                    or source_size > COMPRESS_MAX_BYTES
+                )
+                if (
+                    fmt == "gif"
+                    and not truncated
+                    and not oversized_gif_source
+                ):
+                    copy_file_atomic(source, output_path)
+                    action = "copied"
+                    output_width, output_height = width, height
+                    output_frames = len(frames)
+                    output_durations = durations
+                    output_loop = loop
+                    preview_frame = frames[0].copy() if make_preview else None
+                else:
+                    action = "encoded"
+                    normal_output_too_large = False
+                    needs_resize = (
+                        width > COMPRESS_MAX_DIMENSION
+                        or height > COMPRESS_MAX_DIMENSION
+                    )
+                    if not (oversized_gif_source or needs_resize):
+                        # Try the normal high-quality encode first; most small
+                        # images never need the shared-palette compression path.
+                        save_gif(frames, durations, loop, output_path)
+                        normal_output_too_large = (
+                            output_path.stat().st_size > COMPRESS_MAX_BYTES
+                        )
+                        output_width, output_height = width, height
+                        output_frames = len(frames)
+                        output_durations = durations
+                        output_loop = loop
+                        preview_frame = frames[0].copy() if make_preview else None
+                    if oversized_gif_source or needs_resize or normal_output_too_large:
+                        limited = save_gif_limited(
+                            frames,
+                            durations,
+                            loop,
+                            output_path,
+                        )
+                        output_width = int(limited["width"])
+                        output_height = int(limited["height"])
+                        output_frames = int(limited["frames"])
+                        output_durations = list(limited["durations"])
+                        output_loop = int(limited["loop"])
+                        preview_frame = (
+                            limited["preview_frame"] if make_preview else None
+                        )
+                        compression_info = limited["compression"]
+                        compressed = bool(
+                            compression_info.get("reduced")
+                            or oversized_gif_source
+                            or normal_output_too_large
+                        )
             else:
-                save_gif(frames, durations, loop, output_path)
-                action = "encoded"
+                if fmt == "gif" and not truncated:
+                    copy_file_atomic(source, output_path)
+                    action = "copied"
+                else:
+                    save_gif(frames, durations, loop, output_path)
+                    action = "encoded"
+                output_width, output_height = width, height
+                output_frames = len(frames)
+                output_durations = durations
+                output_loop = loop
+                preview_frame = frames[0].copy() if make_preview else None
 
             item = {
                 "status": "converted",
@@ -908,25 +1307,40 @@ def process(
                 "source": str(source),
                 "source_rel": rel,
                 "source_format": fmt,
-                "source_bytes": source.stat().st_size,
+                "source_bytes": source_size,
                 "output_path": str(output_path),
                 "output_file": output_name,
                 "output_bytes": output_path.stat().st_size,
                 "sha256": source_hash,
                 "pixel_sha256": pixel_hash,
-                "width": width,
-                "height": height,
-                "frames": len(frames),
-                "is_animated": len(frames) > 1,
-                "total_duration_ms": sum(durations),
-                "loop": loop,
+                "width": output_width,
+                "height": output_height,
+                "source_width": width,
+                "source_height": height,
+                "frames": output_frames,
+                "source_frames": len(frames),
+                "is_animated": output_frames > 1,
+                "total_duration_ms": sum(output_durations),
+                "loop": output_loop,
                 "truncated": truncated,
+                "compressed": compressed,
             }
-            preview = (output_name, frames[0].copy()) if make_preview else None
+            if compressed and compression_info is not None:
+                item["compression"] = compression_info
+            preview = (
+                (output_name, preview_frame) if make_preview and preview_frame is not None else None
+            )
             trunc = "（截断）" if truncated else ""
+            comp = ""
+            if compressed:
+                comp = (
+                    f"；压缩 {width}x{height} → {output_width}x{output_height}，"
+                    f"{source_size / 1024:.0f}KB → {output_path.stat().st_size / 1024:.0f}KB，"
+                    f"{len(frames)} → {output_frames} 帧"
+                )
             emit(
                 f"[{position}/{len(files)}] OK [{fmt}] {rel} -> "
-                f"{output_name} ({len(frames)} 帧{trunc})"
+                f"{output_name} ({output_frames} 帧{trunc}{comp})"
             )
             advance_progress(rel)
             return item, preview
@@ -966,6 +1380,8 @@ def process(
                 status = item["status"]
                 if status == "converted":
                     stats["converted"] += 1
+                    if item.get("compressed"):
+                        stats["compressed"] += 1
                     if item.get("action") == "copied":
                         stats["copied_gif"] += 1
                     else:
@@ -998,6 +1414,9 @@ def process(
             "workers": worker_count,
             "source_order": order_info["mode"],
             "use_client_order": use_client_order,
+            "compress_large": compress_large,
+            "compress_max_dimension": COMPRESS_MAX_DIMENSION,
+            "compress_max_bytes": COMPRESS_MAX_BYTES,
         },
         "order": order_info,
         "stats": stats,
@@ -1019,7 +1438,8 @@ def process(
     if order_info.get("message"):
         emit(f"排序提示: {order_info['message']}")
     emit(
-        f"{'已停止' if cancelled else '完成'}：转换 {stats['converted']}，重复 {stats['duplicates']}，"
+        f"{'已停止' if cancelled else '完成'}：转换 {stats['converted']}，"
+        f"压缩 {stats['compressed']}，重复 {stats['duplicates']}，"
         f"失败 {stats['failed']}，不支持 {stats['unsupported']}"
     )
     emit(f"报告: {output_dir / 'report.txt'}")
@@ -1073,6 +1493,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--filename-order", action="store_true",
         help="不使用 QQ 收藏面板顺序，只按来源文件名自然顺序输出",
     )
+    parser.add_argument(
+        "--compress-large",
+        action="store_true",
+        help=(
+            f"压缩超大表情：最长边超过 {COMPRESS_MAX_DIMENSION}px 或文件超过 "
+            f"{COMPRESS_MAX_BYTES // 1024 // 1024}MB 时，缩放到微信/QQ 自定义表情兼容尺寸"
+        ),
+    )
     parser.add_argument("-q", "--quiet", action="store_true", help="只打印最终汇总")
     return parser
 
@@ -1099,6 +1527,7 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
             quiet=args.quiet,
             workers=args.workers,
             use_client_order=not args.filename_order,
+            compress_large=args.compress_large,
         )
     except KeyboardInterrupt:
         print("\n已中断。", file=sys.stderr)

@@ -10,7 +10,7 @@
 
 [![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-blue)](#)
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](#)
-[![Version](https://img.shields.io/badge/release-v1.8.0-3B5BDB)](#)
+[![Version](https://img.shields.io/badge/release-v1.9.0-3B5BDB)](#)
 [![Latest Release](https://img.shields.io/github/v/release/StarFall0220/emoji-converter)](https://github.com/StarFall0220/emoji-converter/releases/latest)
 
 ## 功能特性
@@ -18,7 +18,7 @@
 - **一键批量转换**：PNG / JPG / WebP / BMP / APNG 转 GIF，GIF 原样复制
 - **自动探测缓存**：自动列出 QQ NT 收藏表情、QQ NT 系统表情、微信 3.x 收藏表情
 - **自定义文件夹**：任意表情目录也能选，目录会记住
-- **设置记忆**：自动恢复上次选择的来源、输出目录和五个转换开关
+- **设置记忆**：自动恢复上次选择的来源、输出目录和六个转换开关
 - **后台搜索其他磁盘**：D: / E: 等固定磁盘里寻找 `personal_emoji`、`BaseEmojiSyastems`、`CustomEmotion`
 - **读取 QQ 配置路径**：解析 `UserDataInfo.ini` 的 `UserDataSavePath`
 - **清晰的主题界面**：云白 + 靛蓝配色，圆角卡片、线性图标、深色文字、薄荷绿点缀
@@ -27,6 +27,7 @@
 - **结果快捷操作**：一键打开输出文件夹、查看预览图、报告和日志
 - **按 QQ 收藏面板顺序输出**：读取本机 QQ 收藏排序，包含手动“移到最前”后的顺序；输出编号、预览和报告与客户端一致
 - **保留文件名自然顺序**：非 QQ 收藏或关闭排序读取时，按来源文件名自然排序（`1、2、10`，不会变成 `1、10、2`）
+- **可选超大表情压缩**：勾选后，最长边超过 1024px 或文件超过 1MB 的表情会自动缩小、降色；仍超出时抽帧。默认关闭，不影响小图
 - **高质量 GIF 编码**：逐帧自适应 255/256 色最优调色板，保持原始分辨率
 - **本地优先**：不上传文件、不修改 QQ / 微信缓存目录
 
@@ -47,12 +48,12 @@
 
 请前往 [Releases](https://github.com/StarFall0220/emoji-converter/releases/latest) 下载最新版：
 
-- **安装版**：`emoji-converter-Setup-1.8.0.exe`
+- **安装版**：`emoji-converter-Setup-1.9.0.exe`
   - 中文安装向导，默认安装到当前用户目录 `%LOCALAPPDATA%\Programs\表情转换`
   - 可选创建桌面快捷方式，带开始菜单快捷方式和卸载项
-- **绿色版**：`emoji-converter-Portable-1.8.0.zip`
+- **绿色版**：`emoji-converter-Portable-1.9.0.zip`
   - 解压后运行 `表情转换\表情转换.exe`
-- **源码包**：`emoji-converter-Source-1.8.0.zip`
+- **源码包**：`emoji-converter-Source-1.9.0.zip`
 - 不需要单独安装 Python
 
 > 建议把程序放在有写入权限的普通文件夹中运行；不要放在 `Program Files` 或只读目录。
@@ -66,6 +67,8 @@
 5. 完成后点击「打开输出文件夹」查看结果。
 
 > 选择 QQ NT 收藏表情时，**第一次**转换需要 QQ 正在运行并已登录，程序会读取并安全缓存本机排序密钥（通常约半分钟）。之后即使 QQ 关闭也可读取。可在右上角「转换设置」中关闭「读取 QQ 收藏面板顺序」。
+
+> 如果某些表情在微信/QQ 里提示过大，打开右上角「转换设置」，勾选 **「压缩超大表情」** 后再转换。该开关默认关闭，只有勾选后才会压缩。
 
 ### 输出文件
 
@@ -82,7 +85,24 @@
 >
 > 其他来源（例如微信 3.x 收藏、手动选择的普通文件夹）按**来源文件名**自然排序，小编号会按 `1、2、10` 的顺序输出。微信 3.x 收藏面板顺序目前尚未读取。
 
-命令行转换同样默认尝试读取 QQ 收藏面板顺序；加上 `--filename-order` 可以强制只按来源文件名排序。
+命令行转换同样默认尝试读取 QQ 收藏面板顺序；加上 `--filename-order` 可以强制只按来源文件名排序。加上 `--compress-large` 可开启超大表情压缩；图形界面对应的是「转换设置」里的开关。
+
+### 超大表情压缩
+
+在「转换设置」勾选 **「压缩超大表情」** 后，程序使用以下保守兼容目标：
+
+- 最长边不超过 **1024px**
+- 单个 GIF 文件不超过 **1MB**
+
+只对超过限制的表情启用压缩；未超过限制的小 GIF 会原样复制，不会重新编码。
+
+压缩时优先保留完整画面和动画帧，依次尝试：
+
+1. 按比例缩小到 1024px 以内（保持原宽高比，不裁切）
+2. 减少 GIF 调色板颜色
+3. 必要时抽取部分动画帧，并合并显示时长以保持总播放时长
+
+透明背景和循环播放会保留。极端情况下表情可能变成单帧静态图，具体信息可在 `manifest.json` 对应条目的 `compression` 字段和报告中查看。该目标是面向微信/QQ **个人自定义表情** 的保守兼容值，不是微信表情商店的上架素材规范。
 
 ## 缓存目录在哪里
 
@@ -181,7 +201,7 @@ python sticker_gif_gui.py
 python -m unittest discover -s tests -q
 ```
 
-当前覆盖 19 个自动化测试：格式嗅探、透明 PNG 转 GIF、APNG 帧时长、GIF 原样复制、去重、失败不中断、缩略图目录跳过、QQ 系统表情变体筛选、QQ 系统表情变体单份导出、临时文件权限失败快速返回、自然排序和输出编号顺序，以及 QQ 排序数据库解密/WAL 回放、DPAPI 缓存、收藏面板顺序和回退提示。
+当前覆盖 23 个自动化测试：格式嗅探、透明 PNG 转 GIF、APNG 帧时长、GIF 原样复制、去重、失败不中断、缩略图目录跳过、QQ 系统表情变体筛选、QQ 系统表情变体单份导出、临时文件权限失败快速返回、自然排序和输出编号顺序，以及 QQ 排序数据库解密/WAL 回放、DPAPI 缓存、收藏面板顺序、回退提示、超大表情压缩和抽帧时长合并。
 
 ### 构建 Windows 可执行文件
 
@@ -199,7 +219,7 @@ pyinstaller --noconfirm --clean --windowed --onefile --runtime-tmpdir . `
 ISCC.exe installer.iss
 ```
 
-生成：`release\表情转换-Setup-1.8.0.exe`
+生成：`release\表情转换-Setup-1.9.0.exe`
 
 ## 项目结构
 

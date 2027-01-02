@@ -1302,6 +1302,7 @@ class StickerConverterApp:
         self.var_preview = tk.BooleanVar(value=True)
         self.var_recursive = tk.BooleanVar(value=True)
         self.var_client_order = tk.BooleanVar(value=True)
+        self.var_compress_large = tk.BooleanVar(value=False)
 
         self._make_layout()
         self._build_log_window()
@@ -1576,7 +1577,7 @@ class StickerConverterApp:
             font_size=9, bg=BG,
         )
         close_btn.pack(side="right")
-        card = RoundedCard(container, height=405)
+        card = RoundedCard(container, height=460)
         card.pack(fill="both", expand=True, pady=(px(10), 0))
         ob = card.body
         self.switches: list[ToggleSwitch] = []
@@ -1586,6 +1587,11 @@ class StickerConverterApp:
             ("跳过缩略图", "忽略 Thumb / Preview 等缩略图目录", self.var_skip_thumbs),
             ("生成预览", "输出 preview.png，方便快速查看效果", self.var_preview),
             ("递归子目录", "扫描来源目录下的所有子文件夹", self.var_recursive),
+            (
+                "压缩超大表情",
+                "超 1024px 或 1MB 时自动缩小，适配微信/QQ",
+                self.var_compress_large,
+            ),
             (
                 "读取 QQ 收藏面板顺序",
                 "首次需 QQ 登录；读取收藏排序并安全缓存",
@@ -1622,7 +1628,7 @@ class StickerConverterApp:
             ob, text="QQ 排序密钥用 Windows DPAPI 加密，仅当前 Windows 用户可解密",
             font=(ff, 8), bg=CARD, fg=MUTED, anchor="w",
         ).pack(anchor="w", pady=(px(3), 0))
-        win.geometry(f"{px(520)}x{px(470)}")
+        win.geometry(f"{px(520)}x{px(525)}")
         win.protocol("WM_DELETE_WINDOW", win.withdraw)
         self.settings_window = win
 
@@ -1791,6 +1797,7 @@ class StickerConverterApp:
             "preview": bool(self.var_preview.get()),
             "recursive": bool(self.var_recursive.get()),
             "client_order": bool(self.var_client_order.get()),
+            "compress_large": bool(self.var_compress_large.get()),
         }
         for path in self._settings_candidates():
             try:
@@ -1822,6 +1829,7 @@ class StickerConverterApp:
                 ("preview", self.var_preview),
                 ("recursive", self.var_recursive),
                 ("client_order", self.var_client_order),
+                ("compress_large", self.var_compress_large),
             ):
                 if key in data:
                     var.set(bool(data[key]))
@@ -2077,6 +2085,7 @@ class StickerConverterApp:
             "preview": bool(self.var_preview.get()),
             "recursive": bool(self.var_recursive.get()),
             "client_order": bool(self.var_client_order.get()),
+            "compress_large": bool(self.var_compress_large.get()),
         }
         worker = threading.Thread(
             target=self._worker,
@@ -2105,6 +2114,7 @@ class StickerConverterApp:
                 progress_callback=on_progress,
                 cancel_event=cancel_event,
                 use_client_order=options["client_order"],
+                compress_large=options["compress_large"],
             )
             self.queue.put(("done", code, None))
         except Exception as exc:
@@ -2209,6 +2219,7 @@ class StickerConverterApp:
         duplicates = int(stats.get("duplicates", 0))
         failed = int(stats.get("failed", 0))
         unsupported = int(stats.get("unsupported", 0))
+        compressed = int(stats.get("compressed", 0))
         scanned = int(stats.get("scanned", 0))
         was_cancelled = cancelled or bool(manifest and manifest.get("cancelled"))
         if was_cancelled:
@@ -2226,15 +2237,27 @@ class StickerConverterApp:
         elif failed > 0:
             self._set_status("部分完成", WARN, WARN_BG)
             self.hero_title.configure(text="转换完成，但有文件失败")
-            self.hero_sub.configure(text=f"成功 {converted} 个；失败 {failed} 个，详情见 report.txt。")
-            self.progress_text.configure(text=f"完成 · 共扫描 {scanned} 个文件")
+            self.hero_sub.configure(
+                text=f"成功 {converted} 个；失败 {failed} 个，详情见 report.txt。"
+            )
+            self.progress_text.configure(
+                text=f"完成 · 共扫描 {scanned} 个文件"
+                + (f" · 压缩 {compressed} 个" if compressed else "")
+            )
         else:
             self._set_status("转换完成", SUCCESS, SUCCESS_BG)
             self.hero_title.configure(text="转换完成！")
             self.hero_sub.configure(
-                text=f"成功转换 {converted} 个 GIF，重复跳过 {duplicates} 个。输出已准备好。"
+                text=(
+                    f"成功转换 {converted} 个 GIF"
+                    + (f"，其中压缩 {compressed} 个" if compressed else "")
+                    + f"，重复跳过 {duplicates} 个。输出已准备好。"
+                )
             )
-            self.progress_text.configure(text=f"完成 · 共扫描 {scanned} 个文件")
+            self.progress_text.configure(
+                text=f"完成 · 共扫描 {scanned} 个文件"
+                + (f" · 压缩 {compressed} 个" if compressed else "")
+            )
         order_info = manifest.get("order", {}) if manifest else {}
         if (
             not was_cancelled
@@ -2326,12 +2349,23 @@ class StickerConverterApp:
 def main() -> int:
     if len(sys.argv) >= 3 and sys.argv[1] == "--convert":
         input_path = Path(sys.argv[2]).expanduser()
-        output_path = (
-            Path(sys.argv[3]).expanduser()
-            if len(sys.argv) >= 4
-            else default_gui_output_path(input_path)
+        output_path: Optional[Path] = None
+        compress_large = False
+        use_client_order = True
+        for argument in sys.argv[3:]:
+            if argument == "--compress-large":
+                compress_large = True
+            elif argument == "--filename-order":
+                use_client_order = False
+            elif output_path is None:
+                output_path = Path(argument).expanduser()
+        return converter.process(
+            input_path,
+            output_path or default_gui_output_path(input_path),
+            quiet=True,
+            use_client_order=use_client_order,
+            compress_large=compress_large,
         )
-        return converter.process(input_path, output_path, quiet=True)
 
     _enable_dpi_awareness()
     root = tk.Tk()

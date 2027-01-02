@@ -143,6 +143,127 @@ class ConvertTests(unittest.TestCase):
             ],
         )
 
+    def test_compress_large_is_optional_and_respects_compatibility_limits(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "large"
+            src.mkdir()
+            gradient = Image.linear_gradient("L").resize((1100, 700))
+            colored = Image.merge(
+                "RGB", (gradient, gradient.rotate(180), gradient)
+            ).convert("RGBA")
+            image = Image.new("RGBA", (1200, 800), (0, 0, 0, 0))
+            image.paste(colored, (50, 50))
+            image.save(src / "large.png")
+            out = root / "out"
+            out2 = root / "out2"
+
+            result = self.run_cli(src, "-o", str(out), "--no-preview")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                (manifest["items"][0]["width"], manifest["items"][0]["height"]),
+                (1200, 800),
+            )
+            self.assertFalse(manifest["options"]["compress_large"])
+            self.assertFalse(manifest["items"][0]["compressed"])
+
+            result = self.run_cli(
+                src, "-o", str(out2), "--no-preview", "--compress-large"
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads((out2 / "manifest.json").read_text(encoding="utf-8"))
+            item = manifest["items"][0]
+            self.assertTrue(manifest["options"]["compress_large"])
+            self.assertTrue(item["compressed"])
+            self.assertEqual(manifest["stats"]["compressed"], 1)
+            self.assertLessEqual(max(item["width"], item["height"]), 1024)
+            self.assertLessEqual(item["output_bytes"], app.COMPRESS_MAX_BYTES)
+            self.assertEqual((item["source_width"], item["source_height"]), (1200, 800))
+            self.assertIn("压缩为微信/QQ 兼容尺寸: 1", (out2 / "report.txt").read_text(encoding="utf-8"))
+            with Image.open(out2 / item["output_file"]) as compressed:
+                self.assertLessEqual(max(compressed.size), 1024)
+                rgba = compressed.convert("RGBA")
+                self.assertEqual(rgba.getpixel((0, 0))[3], 0)
+
+    def test_compress_large_leaves_small_gif_byte_identical(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            frames = make_frames()
+            gif_path = src / "small.gif"
+            frames[0].save(
+                gif_path,
+                format="GIF",
+                save_all=True,
+                append_images=frames[1:],
+                duration=100,
+                loop=0,
+            )
+            out = root / "out"
+            result = self.run_cli(
+                src, "-o", str(out), "--no-preview", "--compress-large"
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            item = manifest["items"][0]
+            self.assertEqual(item["action"], "copied")
+            self.assertFalse(item["compressed"])
+            self.assertEqual(
+                (out / item["output_file"]).read_bytes(), gif_path.read_bytes()
+            )
+
+    def test_compress_large_shrinks_oversized_animation(self):
+        import random
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            rng = random.Random(99)
+            frames = [
+                Image.frombytes("RGBA", (440, 440), rng.randbytes(440 * 440 * 4))
+                for _ in range(10)
+            ]
+            durations = [100] * 10
+            data = app._encode_gif_bytes_shared(
+                frames, durations, 0, colors=256, dither=True, optimize=False
+            )
+            self.assertGreater(len(data), app.COMPRESS_MAX_BYTES)
+            (src / "big_anim.gif").write_bytes(data)
+            out = root / "out"
+            result = self.run_cli(
+                src, "-o", str(out), "--no-preview", "--compress-large"
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+            item = manifest["items"][0]
+            self.assertTrue(item["compressed"])
+            self.assertEqual(item["source_frames"], 10)
+            self.assertLessEqual(item["output_bytes"], app.COMPRESS_MAX_BYTES)
+            self.assertLessEqual(max(item["width"], item["height"]), 1024)
+            with Image.open(out / item["output_file"]) as compressed:
+                self.assertEqual(getattr(compressed, "n_frames", 1), item["frames"])
+                self.assertLessEqual(
+                    (out / item["output_file"]).stat().st_size,
+                    app.COMPRESS_MAX_BYTES,
+                )
+
+    def test_thin_frames_merges_durations(self):
+        frames = [Image.new("RGBA", (8, 8), (i, i, i, 255)) for i in range(3)]
+        thinned, durations = app._thin_frames(frames, [100, 150, 200], 2)
+        self.assertEqual(len(thinned), 2)
+        self.assertEqual(durations, [250, 200])
+        single, single_durations = app._thin_frames(frames, [100, 150, 200], 3)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single_durations, [0])
+
     def test_qq_panel_order_controls_output_numbering(self):
         import tempfile
         from unittest import mock
